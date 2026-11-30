@@ -1,17 +1,17 @@
 //! zk_auth
 //!
-//! A research-oriented Zero-Knowledge Authentication framework
-//! implementing the Schnorr identification protocol and
-//! Fiat–Shamir signature transformation.
+//! A research-oriented zero-knowledge authentication library implementing
+//! the Schnorr identification protocol, made non-interactive with the
+//! Fiat–Shamir transform, over the Ristretto255 group.
 //!
 //! # Overview
 //!
 //! This crate provides:
 //!
-//! - Schnorr zero-knowledge identification
-//! - Fiat–Shamir signature scheme
-//! - Ristretto255 elliptic curve abstraction
-//! - Transcript-based challenge generation
+//! - Schnorr proofs of knowledge of a discrete logarithm
+//! - A domain-separated Fiat–Shamir transcript
+//! - Registration and challenge–response authentication with single-use nonces
+//! - Replay, cross-user, cross-protocol and forged-nonce rejection
 //!
 //! ⚠️ **Security Notice**
 //!
@@ -42,6 +42,7 @@
 //!
 //! assert_eq!(result.username, "alice");
 //! ```
+//!
 //! # Protocol
 //!
 //! The protocol follows the classical Schnorr identification flow:
@@ -58,6 +59,8 @@
 //! Security relies on the hardness of the
 //! **discrete logarithm problem over Ristretto255**.
 
+#![forbid(unsafe_code)]
+
 pub mod auth;
 pub mod config;
 pub mod crypto;
@@ -65,22 +68,13 @@ pub mod errors;
 pub mod models;
 pub mod protocol;
 
-// ---------------------------------------------------------------------------
-// Test utilities
-// ---------------------------------------------------------------------------
+// Test utilities.
 //
-// FIX: was #[cfg(test)] pub mod test_utils
-// #[cfg(test)] makes this invisible to files in tests/ — integration tests
-// compile as a separate crate and cannot see cfg(test) items from zk_auth.
-// Removing the gate makes zk_auth::test_utils importable everywhere.
-//
-// DeterministicRng is documented as non-cryptographic and must never
-// be used in production — the module-level warning enforces this.
-
+// `DeterministicRng` is NOT cryptographically secure. It is compiled only
+// for this crate's own unit tests, or when the `test-utils` feature is
+// enabled (the integration tests and benches turn it on through the
+// self dev-dependency in Cargo.toml). Normal builds never contain it.
+#[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
-
-// ---------------------------------------------------------------------------
-// Re-exports
-// ---------------------------------------------------------------------------
 
 pub use errors::{Result, ZkAuthError};

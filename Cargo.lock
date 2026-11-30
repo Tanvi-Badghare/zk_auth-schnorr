@@ -781,7 +781,6 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "curve25519-dalek",
- "digest",
  "hex",
  "rand",
  "serde",
@@ -789,6 +788,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "zeroize",
+ "zk-auth",
 ]
 
 [[package]]

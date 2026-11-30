@@ -239,7 +239,7 @@ mod authentication_errors {
         // FIX: UserNotFound now holds a String — match with (_) not unit pattern
         assert!(matches!(
             auth.issue_challenge("nobody", &mut DeterministicRng::new(600)),
-            Err(ZkAuthError::UserNotFound(_))
+            Err(ZkAuthError::AuthenticationFailed)
         ));
     }
 

@@ -1,6 +1,6 @@
 //! Authentication protocol.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use rand::rngs::OsRng;
@@ -69,12 +69,28 @@ pub struct AuthResult {
     pub session_token: Vec<u8>,
 }
 
+/// Server side of the challenge–response protocol (the replay detector).
+///
+/// Nonce policy:
+/// * A nonce is valid only for the user it was issued to and only for
+///   [`CHALLENGE_TTL`].
+/// * A **successful** verification burns the nonce, so it can never be used
+///   again.
+/// * A **failed** verification deliberately does *not* burn it. Otherwise an
+///   attacker who can see a challenge on the wire could submit garbage first
+///   and lock the legitimate user out of that challenge. A failed attempt
+///   gives the attacker nothing: forging a proof needs the secret key.
+/// * Unknown users and bad proofs return the same error, so callers cannot
+///   use the API to find out which usernames exist.
 pub struct Authenticator<'r> {
     registry: &'r Registry,
     /// Issued, not yet used: (nonce, username) -> time of issue.
     pending: HashMap<([u8; NONCE_LEN], String), Instant>,
-    /// Nonces already used for a successful authentication.
-    consumed: HashSet<[u8; NONCE_LEN]>,
+    /// Nonces burned by a successful authentication, with the time of use.
+    /// Entries older than [`CHALLENGE_TTL`] are dropped: such a nonce can no
+    /// longer be pending anyway, so keeping it longer adds no protection and
+    /// would let the set grow without bound.
+    consumed: HashMap<[u8; NONCE_LEN], Instant>,
     /// Per-authenticator secret mixed into session tokens, so a token cannot
     /// be computed from the (public) username and nonce alone.
     server_key: [u8; 32],
@@ -87,19 +103,22 @@ impl<'r> Authenticator<'r> {
         Self {
             registry,
             pending: HashMap::new(),
-            consumed: HashSet::new(),
+            consumed: HashMap::new(),
             server_key,
         }
     }
 
-    /// True if `nonce` has already been used for a successful authentication.
+    /// True if `nonce` was used for a successful authentication within the
+    /// last [`CHALLENGE_TTL`].
     pub fn is_consumed(&self, nonce: &[u8; NONCE_LEN]) -> bool {
-        self.consumed.contains(nonce)
+        self.consumed.contains_key(nonce)
     }
 
     fn purge_expired(&mut self) {
         self.pending
             .retain(|_, issued| issued.elapsed() <= CHALLENGE_TTL);
+        self.consumed
+            .retain(|_, used| used.elapsed() <= CHALLENGE_TTL);
     }
 
     pub fn issue_challenge<R: RngCore + CryptoRng>(
@@ -107,8 +126,9 @@ impl<'r> Authenticator<'r> {
         username: &str,
         rng: &mut R,
     ) -> Result<AuthChallenge> {
+        // Same error as a failed proof: do not reveal which users exist.
         if self.registry.lookup(username).is_none() {
-            return Err(ZkAuthError::UserNotFound(username.into()));
+            return Err(ZkAuthError::AuthenticationFailed);
         }
         self.purge_expired();
         if self.pending.len() >= MAX_PENDING_NONCES {
@@ -131,7 +151,7 @@ impl<'r> Authenticator<'r> {
         let record = self
             .registry
             .lookup(&proof.username)
-            .ok_or_else(|| ZkAuthError::UserNotFound(proof.username.clone()))?;
+            .ok_or(ZkAuthError::AuthenticationFailed)?;
 
         // The proof must be for the user the challenge was issued to.
         if proof.username != challenge.username {
@@ -142,7 +162,7 @@ impl<'r> Authenticator<'r> {
         match self.pending.get(&key) {
             Some(issued)
                 if issued.elapsed() <= CHALLENGE_TTL
-                    && !self.consumed.contains(&challenge.nonce) => {}
+                    && !self.consumed.contains_key(&challenge.nonce) => {}
             _ => return Err(ZkAuthError::AuthenticationFailed),
         }
 
@@ -153,7 +173,7 @@ impl<'r> Authenticator<'r> {
         }
 
         self.pending.remove(&key);
-        self.consumed.insert(challenge.nonce);
+        self.consumed.insert(challenge.nonce, Instant::now());
 
         Ok(AuthResult {
             username: proof.username.clone(),
@@ -183,4 +203,57 @@ fn derive_session_token(server_key: &[u8; 32], username: &str, nonce: &[u8; NONC
     h.update(username.as_bytes());
     h.update(nonce);
     h.finalize().to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::registration::RegistrationRequest;
+
+    fn registry_with(name: &str) -> (Registry, Keypair) {
+        let kp = Keypair::generate(&mut OsRng).unwrap();
+        let req = RegistrationRequest::new(name, &kp, &mut OsRng).unwrap();
+        let mut registry = Registry::new();
+        registry.register(req).unwrap();
+        (registry, kp)
+    }
+
+    #[test]
+    fn unknown_user_gets_generic_error_at_challenge() {
+        let (registry, _) = registry_with("alice");
+        let mut auth = Authenticator::new(&registry);
+        assert!(matches!(
+            auth.issue_challenge("ghost", &mut OsRng),
+            Err(ZkAuthError::AuthenticationFailed)
+        ));
+    }
+
+    #[test]
+    fn unknown_user_gets_generic_error_at_verify() {
+        let (registry, _) = registry_with("alice");
+        let mut auth = Authenticator::new(&registry);
+
+        let ghost_kp = Keypair::generate(&mut OsRng).unwrap();
+        let challenge = AuthChallenge::new("ghost", &mut OsRng);
+        let proof = AuthProof::new(&challenge, &ghost_kp, &mut OsRng).unwrap();
+
+        assert!(matches!(
+            auth.verify(&proof, &challenge),
+            Err(ZkAuthError::AuthenticationFailed)
+        ));
+    }
+
+    #[test]
+    fn success_burns_nonce_and_clears_pending() {
+        let (registry, kp) = registry_with("alice");
+        let mut auth = Authenticator::new(&registry);
+
+        let challenge = auth.issue_challenge("alice", &mut OsRng).unwrap();
+        let proof = AuthProof::new(&challenge, &kp, &mut OsRng).unwrap();
+        auth.verify(&proof, &challenge).unwrap();
+
+        assert!(auth.is_consumed(&challenge.nonce));
+        assert!(auth.pending.is_empty());
+        assert!(auth.verify(&proof, &challenge).is_err());
+    }
 }
